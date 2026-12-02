@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Service triage</title>
+  <script defer src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body {margin:0;background:#f4f7fa;color:#17233a;font:16px/1.55 system-ui,sans-serif}
+    main {max-width:1080px;margin:auto;padding:32px 20px}
+    section, article, details {background:white;border:1px solid #d6dfea;border-radius:14px;padding:18px;margin:0 0 16px}
+    h1,h2,p {margin:0 0 8px} h1 {font-size:2rem} h2 {font-size:1.1rem}
+    #attention {background:#fff6e6;border-color:#e6bd77}
+    #cards {display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
+    output {display:block;font-size:1.6rem;font-weight:700}
+    .muted {color:#4d6077} .table-wrap {overflow:auto} table {border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+    th,td {padding:8px 12px;border-bottom:1px solid #e5ebf3;text-align:left;white-space:nowrap}
+    select,button {font:inherit;background:white;border:1px solid #a5b3c5;border-radius:8px;padding:6px 10px}
+    [hidden] {display:none !important}
+    #filter {display:flex;gap:8px;align-items:center;margin:16px 0;flex-wrap:wrap} button {cursor:pointer}
+    ul {margin:8px 0;padding-left:24px;list-style:disc}
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 class="font-bold tracking-tight">Service triage</h1>
+    <p id="snapshot" class="muted" role="status">Loading usage data...</p>
+  </header>
+  <section id="attention" hidden aria-labelledby="attention-title">
+    <h2 id="attention-title" class="font-semibold">Needs Attention</h2>
+    <ul id="alerts"></ul>
+  </section>
+  <div id="filter" hidden>
+    <label for="service">Service</label>
+    <select id="service"><option value="">All services</option></select>
+  </div>
+  <div id="dashboard" hidden>
+    <div id="cards" aria-label="Key performance indicators">
+      <article><h2>Request error rate vs. target</h2><output id="error-rate"></output><p id="error-note" class="muted"></p></article>
+      <article><h2>Highest reported p95</h2><output id="latency"></output><p id="latency-note" class="muted"></p></article>
+      <article><h2>7-day request volume</h2><output id="volume"></output><p id="volume-note" class="muted"></p></article>
+    </div>
+    <section aria-labelledby="history">
+      <h2 id="history" class="font-semibold">Daily service history</h2>
+      <div class="table-wrap">
+        <table aria-labelledby="history">
+          <thead><tr><th>Date</th><th>Service</th><th>Requests</th><th>Errors</th><th>Error rate</th><th>p95 latency</th><th>Cost (USD)</th></tr></thead>
+          <tbody id="history-rows"></tbody>
+        </table>
+      </div>
+    </section>
+    <details>
+      <summary id="quality-summary">Data quality</summary>
+      <ul id="quality"></ul>
+    </details>
+  </div>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const number = new Intl.NumberFormat('en-US');
+  const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+  const target = 0.01;
+  const pct = rate => (rate * 100).toFixed(2) + '%';
+  const ms = value => number.format(Math.round(value)) + ' ms';
+  const sum = (rows, key) => rows.reduce((total, row) => total + row[key], 0);
+  const rate = rows => sum(rows, 'requests') ? sum(rows, 'errors') / sum(rows, 'requests') : null;
+  const meanP95 = rows => {
+    const present = rows.filter(row => row.p95_ms !== null);
+    return present.length ? sum(present, 'p95_ms') / present.length : null;
+  };
+  function daysBefore(date, days) {
+    const result = new Date(date);
+    result.setUTCDate(result.getUTCDate() - days);
+    return result.toISOString().slice(0, 10);
+  }
+
+  function addText(parent, tag, text) {
+    const element = document.createElement(tag);
+    element.textContent = text;
+    parent.append(element);
+    return element;
+  }
+
+  function renderAlerts(data) {
+    for (const service of data.services) {
+      const rows = data.rows.filter(row => row.service === service);
+      const recentStart = daysBefore(data.latestDate, 2);
+      const baselineStart = daysBefore(data.latestDate, 29);
+      const recent = rows.filter(row => row.date >= recentStart);
+      const baseline = rows.filter(row => row.date >= baselineStart && row.date < recentStart);
+      if (new Set(recent.map(row => row.date)).size < 3 || new Set(baseline.map(row => row.date)).size < 14) continue;
+      const notes = [];
+      const beforeRate = rate(baseline);
+      const nowRate = rate(recent);
+      if (beforeRate !== null && nowRate !== null && nowRate >= 1.5 * beforeRate && nowRate - beforeRate >= 0.005) {
+        notes.push('error rate ' + pct(nowRate) + ' vs. ' + pct(beforeRate));
+      }
+      const beforeP95 = meanP95(baseline);
+      const nowP95 = meanP95(recent);
+      const validDays = sample => new Set(sample.filter(row => row.p95_ms !== null).map(row => row.date)).size;
+      if (validDays(recent) === 3 && validDays(baseline) >= 14 && nowP95 >= 1.5 * beforeP95 && nowP95 - beforeP95 >= 50) {
+        notes.push('mean daily p95 ' + ms(nowP95) + ' vs. ' + ms(beforeP95));
+      }
+      if (!notes.length) continue;
+      const item = addText($('alerts'), 'li', service + ' | ' + notes.join(', ') + ' ');
+      const button = addText(item, 'button', 'View ' + service);
+      button.addEventListener('click', () => {
+        $('service').value = service;
+        renderSelection(data);
+        $('service').focus();
+      });
+    }
+    if (!$('alerts').children.length) addText($('alerts'), 'li', 'No spikes met the alert thresholds.');
+    addText($('attention'), 'p', 'Latest 3 days compared with the preceding days in the trailing 30-day window.').className = 'muted';
+    $('attention').hidden = false;
+  }
+
+  function renderSelection(data) {
+    const selected = $('service').value;
+    const rows = data.rows.filter(row => !selected || row.service === selected);
+    const latest = rows.filter(row => row.date === data.latestDate);
+    const current = rows.filter(row => row.date >= daysBefore(data.latestDate, 6));
+    const previous = rows.filter(row => row.date >= daysBefore(data.latestDate, 13) && row.date < daysBefore(data.latestDate, 6));
+    const expected = selected ? 1 : data.services.length;
+    const coverage = sample => new Set(sample.map(row => row.date + '/' + row.service)).size;
+    const currentRate = rate(latest);
+    const slowest = latest.filter(row => row.p95_ms !== null).sort((a, b) => b.p95_ms - a.p95_ms)[0];
+
+    $('error-rate').textContent = currentRate === null ? 'Unavailable' : pct(currentRate);
+    const targetStatus = currentRate === null ? '' : currentRate > target ? 'Above ' : 'At or below ';
+    $('error-note').textContent = targetStatus + '1.00% provisional target'
+      + (latest.length ? ' / ' + number.format(sum(latest, 'errors')) + ' errors' : '')
+      + (coverage(latest) < expected ? ' / Incomplete coverage' : '');
+    $('latency').textContent = slowest ? ms(slowest.p95_ms) : 'Unavailable';
+    const latencyCoverage = coverage(latest.filter(row => row.p95_ms !== null));
+    $('latency-note').textContent = (slowest ? slowest.service : 'No latency reported')
+      + ' / ' + latencyCoverage + ' of ' + expected + ' services reporting latency';
+
+    const currentVolume = sum(current, 'requests');
+    const dayPairs = Array.from({ length: 7 }, (_, offset) => [
+      current.filter(row => row.date === daysBefore(data.latestDate, offset)),
+      previous.filter(row => row.date === daysBefore(data.latestDate, offset + 7))
+    ]).filter(([recentDay, priorDay]) => coverage(recentDay) === expected && coverage(priorDay) === expected);
+    const matchedVolume = sum(dayPairs.flatMap(([recentDay]) => recentDay), 'requests');
+    const matchedPreviousVolume = sum(dayPairs.flatMap(([, priorDay]) => priorDay), 'requests');
+    $('volume').textContent = current.length ? number.format(currentVolume) : 'Unavailable';
+    const change = matchedPreviousVolume > 0
+      ? new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1, signDisplay: 'exceptZero' })
+        .format((matchedVolume - matchedPreviousVolume) / matchedPreviousVolume) + ' vs. previous 7 days'
+      : 'Comparison unavailable';
+    const coverageNote = dayPairs.length < 7 ? ' / ' + dayPairs.length + ' of 7 matched days' : '';
+    $('volume-note').textContent = change + coverageNote
+      + (coverage(current) < 7 * expected ? ' / Current total is partial' : '')
+      + (current.length ? ' / ' + usd.format(sum(current, 'cost_usd')) + ' reported cost' : '');
+
+    const shown = rows.slice();
+    const missing = data.dataQualityReport.issues.filter(issue => issue.type === 'missing-service-day' && (!selected || issue.service === selected));
+    shown.push(...missing);
+    shown.sort((a, b) => b.date.localeCompare(a.date) || a.service.localeCompare(b.service));
+    const history = $('history-rows');
+    history.replaceChildren();
+    for (const row of shown) {
+      const tr = document.createElement('tr');
+      const values = row.type
+        ? [row.date, row.service, 'Missing', '-', '-', '-', '-']
+        : [row.date, row.service, number.format(row.requests), number.format(row.errors),
+          row.requests ? pct(row.errors / row.requests) : '-', row.p95_ms === null ? 'Missing' : ms(row.p95_ms),
+          usd.format(row.cost_usd)];
+      for (const value of values) addText(tr, 'td', value);
+      history.append(tr);
+    }
+    if (!shown.length) addText(addText(history, 'tr', ''), 'td', 'No usage rows.');
+  }
+
+  async function load() {
+    const response = await fetch('/api/usage');
+    if (!response.ok) throw new Error('Usage API returned ' + response.status + '.');
+    const data = await response.json();
+    if (!data.latestDate) {
+      $('snapshot').textContent = 'No dated usage records are available.';
+      return;
+    }
+    $('snapshot').textContent = 'Latest data: ' + data.latestDate;
+    for (const service of data.services) addText($('service'), 'option', service).value = service;
+    $('service').addEventListener('change', () => renderSelection(data));
+    const report = data.dataQualityReport;
+    $('quality-summary').textContent = 'Data quality: ' + report.droppedRows + ' rows dropped, ' + report.fixedRows + ' rows fixed';
+    const labels = {
+      duplicate: 'Duplicate removed', conflict: 'Conflicting record reviewed by precedence rule',
+      'missing-latency': 'Latency missing', 'negative-cost': 'Negative cost retained',
+      'missing-service-day': 'Service-day missing', 'invalid-row': 'Invalid record removed',
+      'normalized-service': 'Service name normalized'
+    };
+    for (const issue of report.issues) addText($('quality'), 'li',
+      [issue.date, issue.service, labels[issue.type]].filter(Boolean).join(' / '));
+    if (!report.issues.length) addText($('quality'), 'li', 'No data-quality issues recorded.');
+    renderAlerts(data);
+    renderSelection(data);
+    $('filter').hidden = false;
+    $('dashboard').hidden = false;
+  }
+
+  load().catch(error => { $('snapshot').textContent = 'Could not load usage data. ' + error.message; });
+</script>
+</body>
+</html>
+
